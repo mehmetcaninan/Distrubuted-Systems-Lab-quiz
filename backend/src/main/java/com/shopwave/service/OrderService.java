@@ -19,6 +19,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.UUID;
 
@@ -61,6 +63,13 @@ public class OrderService {
     private long stockReservationTimeoutMs;
     @Value("${shopwave.timeout.order-placement-ms:5000}")
     private long orderPlacementDeadlineMs;
+    @Value("${shopwave.idempotency.enabled:false}")
+    private boolean idempotencyEnabled;
+    @Value("${shopwave.idempotency.ttl-seconds:300}")
+    private long idempotencyTtlSeconds;
+
+    private final Map<String, IdempotencyEntry> idempotencyCache = new ConcurrentHashMap<>();
+    private final Map<String, Object> idempotencyLocks = new ConcurrentHashMap<>();
 
     // ─── Queries ──────────────────────────────────────────────
 
@@ -93,8 +102,48 @@ public class OrderService {
      * Stok rezervasyonu ve sipariş kaydı atomik — ya hepsi, ya hiçbiri.
      */
     @Transactional
+    public OrderDto placeOrder(PlaceOrderRequest req, String idempotencyKey) {
+        if (!idempotencyEnabled) {
+            return placeOrderInternal(req);
+        }
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("X-Idempotency-Key header is required when idempotency is enabled");
+        }
+
+        evictExpiredIdempotencyEntries();
+        IdempotencyEntry cached = idempotencyCache.get(idempotencyKey);
+        if (cached != null && !cached.isExpired()) {
+            log.info("Idempotency hit key={}", idempotencyKey);
+            return cached.response();
+        }
+
+        Object keyLock = idempotencyLocks.computeIfAbsent(idempotencyKey, k -> new Object());
+        synchronized (keyLock) {
+            try {
+                IdempotencyEntry secondCheck = idempotencyCache.get(idempotencyKey);
+                if (secondCheck != null && !secondCheck.isExpired()) {
+                    log.info("Idempotency hit key={} (after lock)", idempotencyKey);
+                    return secondCheck.response();
+                }
+
+                OrderDto created = placeOrderInternal(req);
+                long ttlMs = Math.max(0, idempotencyTtlSeconds * 1000L);
+                idempotencyCache.put(idempotencyKey, new IdempotencyEntry(
+                        created,
+                        System.currentTimeMillis() + ttlMs
+                ));
+                return created;
+            } finally {
+                idempotencyLocks.remove(idempotencyKey, keyLock);
+            }
+        }
+    }
+
     public OrderDto placeOrder(PlaceOrderRequest req) {
-        // TODO LAB-5: X-Idempotency-Key kontrolü
+        return placeOrder(req, null);
+    }
+
+    private OrderDto placeOrderInternal(PlaceOrderRequest req) {
         // TODO LAB-2: Chaos delay — yapay gecikme enjekte et
         long orderStartedNs = System.nanoTime();
         applyChaosDelayIfEnabled("placeOrder");
@@ -150,6 +199,10 @@ public class OrderService {
         return toDto(order);
     }
 
+    private void evictExpiredIdempotencyEntries() {
+        idempotencyCache.entrySet().removeIf(entry -> entry.getValue().isExpired());
+    }
+
     private void checkTimeout(String operationName, long startedNs, long timeoutMs) {
         if (timeoutMs <= 0) {
             return;
@@ -176,6 +229,12 @@ public class OrderService {
 
     private long elapsedMs(long startedNs) {
         return (System.nanoTime() - startedNs) / 1_000_000L;
+    }
+
+    private record IdempotencyEntry(OrderDto response, long expiresAtEpochMs) {
+        private boolean isExpired() {
+            return System.currentTimeMillis() > expiresAtEpochMs;
+        }
     }
 
     private void applyChaosDelayIfEnabled(String operationName) {
