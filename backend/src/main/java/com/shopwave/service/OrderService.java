@@ -7,6 +7,7 @@ import com.shopwave.dto.OrderDto.OrderItemDto;
 import com.shopwave.dto.PlaceOrderRequest;
 import com.shopwave.exception.InvalidOrderStateException;
 import com.shopwave.exception.NotFoundException;
+import com.shopwave.exception.OperationTimeoutException;
 import com.shopwave.repository.CustomerRepository;
 import com.shopwave.repository.OrderRepository;
 import com.shopwave.repository.ProductRepository;
@@ -56,6 +57,10 @@ public class OrderService {
     private long chaosDelayFixedMs;
     @Value("${shopwave.chaos.delay.jitter-ms:0}")
     private long chaosDelayJitterMs;
+    @Value("${shopwave.timeout.stock-reservation-ms:2000}")
+    private long stockReservationTimeoutMs;
+    @Value("${shopwave.timeout.order-placement-ms:5000}")
+    private long orderPlacementDeadlineMs;
 
     // ─── Queries ──────────────────────────────────────────────
 
@@ -90,9 +95,10 @@ public class OrderService {
     @Transactional
     public OrderDto placeOrder(PlaceOrderRequest req) {
         // TODO LAB-5: X-Idempotency-Key kontrolü
-        // TODO LAB-4: Timeout deadline — bu metot X ms'den uzun sürerse TimeoutException fırlat
         // TODO LAB-2: Chaos delay — yapay gecikme enjekte et
+        long orderStartedNs = System.nanoTime();
         applyChaosDelayIfEnabled("placeOrder");
+        checkDeadline("placeOrder", orderStartedNs, orderPlacementDeadlineMs);
 
         Customer customer = customerRepository.findById(req.getCustomerId())
                 .orElseThrow(() -> new NotFoundException("Customer not found: " + req.getCustomerId()));
@@ -107,6 +113,7 @@ public class OrderService {
 
         // Her sipariş kalemi için: ürünü bul, stok rezerve et, item ekle
         for (PlaceOrderRequest.OrderItemRequest itemReq : req.getItems()) {
+            checkDeadline("placeOrder", orderStartedNs, orderPlacementDeadlineMs);
             Product product = productRepository.findByIdWithLock(itemReq.getProductId())
                     .orElseThrow(() -> new NotFoundException("Product not found: " + itemReq.getProductId()));
 
@@ -116,7 +123,10 @@ public class OrderService {
 
             // InventoryService.reserve() bu transaction'a katılır.
             // Dağıtık mimaride bu satır HTTP çağrısına dönüşecek → atomiklik bozulacak.
+            long reserveStartedNs = System.nanoTime();
             inventoryService.reserve(product.getId(), itemReq.getQuantity());
+            checkTimeout("reserveStock", reserveStartedNs, stockReservationTimeoutMs);
+            checkDeadline("placeOrder", orderStartedNs, orderPlacementDeadlineMs);
 
             OrderItem item = OrderItem.builder()
                     .order(order)
@@ -138,6 +148,34 @@ public class OrderService {
                 order.getOrderRef(), customer.getId(), order.getTotalAmount());
 
         return toDto(order);
+    }
+
+    private void checkTimeout(String operationName, long startedNs, long timeoutMs) {
+        if (timeoutMs <= 0) {
+            return;
+        }
+        long elapsedMs = elapsedMs(startedNs);
+        if (elapsedMs > timeoutMs) {
+            throw new OperationTimeoutException(
+                    "Operation timed out: %s exceeded %d ms (elapsed=%d ms)"
+                            .formatted(operationName, timeoutMs, elapsedMs));
+        }
+    }
+
+    private void checkDeadline(String operationName, long startedNs, long deadlineMs) {
+        if (deadlineMs <= 0) {
+            return;
+        }
+        long elapsedMs = elapsedMs(startedNs);
+        if (elapsedMs > deadlineMs) {
+            throw new OperationTimeoutException(
+                    "Deadline exceeded: %s exceeded %d ms (elapsed=%d ms)"
+                            .formatted(operationName, deadlineMs, elapsedMs));
+        }
+    }
+
+    private long elapsedMs(long startedNs) {
+        return (System.nanoTime() - startedNs) / 1_000_000L;
     }
 
     private void applyChaosDelayIfEnabled(String operationName) {
